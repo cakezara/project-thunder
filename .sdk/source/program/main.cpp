@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 typedef uint8_t u8;
@@ -32,18 +33,40 @@ namespace {
     constexpr ptr a_fwinit = 0x3149d74, a_fwshot = 0x31497c0, a_fwgnd = 0x31490b0;
     constexpr ptr a_fwtgt = 0x3147f70, a_fwaim = 0x3147540, a_fwput = 0x314a0f0, a_fwtrig = 0x29de900;
 
+    // inkstrike stuff, the falling thing + tornado are the triple strike ones
+    constexpr ptr a_mscalc = 0x2615020, a_msproj = 0x261ccd0;
+    constexpr ptr a_rkarg = 0x1bb74d0, a_blarg = 0x1911f30;
+    constexpr ptr a_padget = 0x4d5a850, a_padmgr = 0x5f2dac0, a_padkey = 0x5f2cc80;
+    constexpr ptr a_clock = 0x5f2e400;
+    constexpr ptr a_lifcap = 0xa5223c;   // fmov s1, 1.0
+    constexpr ptr a_blend = 0x1910750;   // where the tornado checks if its done
+    constexpr ptr a_uishow = 0x15d9ba0, a_uihide = 0x15d9c14, a_mline = 0x261de58, a_xshow = 0x261c71c, a_xhide = 0x261c860, a_cardvt = 0x5ec1828;   // player cards / dotted lines on the map
+
+    constexpr ptr a_tank = 0x28cb830, a_tkid = 0x2b39b10, a_tkvar = 0x2b3aa90, a_tkadd = 0x16eb000, a_tkrm = 0x16ee1f0, a_tkdrop = 0x16ea5f0, a_tkfn = 0x5c5ad18;   // whats on your back
+
+    constexpr ptr a_play = 0x4e1e390, a_fxfin = 0x488e6c0, a_emmtx = 0xa52250, a_emcol = 0xa58a0c, a_misl = 0x1bb60fc, a_inkst = 0x190f96c;   // fxfin = last stop before the effect gets its size
+    constexpr ptr a_plgd = 0x40f01fc, a_pltxt = 0x40f0400, a_plshow = 0x28e3334, a_plid = 0x5f3ef98, a_scrs = 0x5f2db40, a_uimg = 0x5f2daa0, a_hudhid = 0x4050510, a_plvt = 0x5e770f8;   // the little "Deploy!" card
+
     constexpr ptr r_net = 0x29df948;   // launch came from someone elses friggin packet yo
     constexpr ptr r_hitrad = 0x1ba5b0c;
 
+    constexpr int strkid = 50016;   // same id as the row in WeaponInfoSpecial
     constexpr u32 tag = 0x7a11;   // game only sends 16 bits of this!! bigger = nobody else sees the beam
-    static_assert(tag < 0x10000);
+    constexpr u32 tagk = 0x7a12;  // same thing for the inkstrike
+    static_assert(tag < 0x10000 && tagk < 0x10000);
     constexpr u32 hitmask = 0x0f099028;   // same one the 5.1 lasers use
 
     constexpr float muzy = 0.304f, muzz = 2.1306f;
     constexpr float legs = 0.7951f;
     constexpr float ahead = 0.6f;
     constexpr float wide = 0.9f;
+    constexpr float step = 0.35f;   // floor further down than this = you popped it mid air
     constexpr float shknear = 6, shkfar = 30;
+
+    constexpr float sky = 150, blow = 9, ceil_ = 15;
+    constexpr int upfor = 60, fallat = 41, landat = 150;   // frames since launch. falling noise is 109 long so it ends right when it hits
+    constexpr int grow = 90, stay = 180;   // tornado, grow has to match RadiusSpreadFrame in params
+    constexpr u32 b_ok = 1, b_map = 8, b_fire = 0x20;
 
     // what the game has here before sr/other menus get to it
     constexpr u32 ogl[][2] = {
@@ -67,10 +90,19 @@ namespace {
     struct wail { ptr wep; u64 hnd; int id; fxh fx; int idle; };
     struct beam { ptr p; bool net, shot; u32 age; };
     struct want { bool on, net; u32 who; };
+    struct hnd { u64 h; int id; };
+    struct strk { ptr wep; hnd rk, bl; bool pick; int homed, seen; float home; v3 to; };
+    struct drop { bool on, net, fell, hit; hnd rk, bl; u8 who[0x18]; int kd, team; u32 wid; int t0; v3 to; fxh tw, mk[4]; int tries; };
 
     wail wails[16];
     beam beams[16];
     want wants[16];
+    strk strks[16];
+    drop drops[16];
+    bool plhit = false;
+    bool mapup = false, mapmine = false;
+    bool xup = false;
+    ptr card = 0;   // the names + gear screen, only set while its showing
     ptr me = 0;
     alignas(16) u8 argbuf[0x100];
     void* larg = nullptr;
@@ -81,7 +113,8 @@ namespace {
 #define cameby(o) (reinterpret_cast<ptr>(__builtin_return_address(0)) == fn<ptr>(o))
 
     // arg ctor wants a heap so give it one that only knows about argbuf
-    void* fakealc(void*, u64 n, u64) { return n <= sizeof argbuf ? argbuf : nullptr; }
+    u8* argto = argbuf;
+    void* fakealc(void*, u64 n, u64) { return n <= sizeof argbuf ? argto : nullptr; }
     void* const fakevt[16] = { 0, 0, 0, 0, 0, 0, reinterpret_cast<void*>(&fakealc) };
     struct { void* const* vt; } fakeheap = { fakevt };
 
@@ -120,6 +153,11 @@ namespace {
             return true;
         }
         return false;
+    }
+
+    strk* sget(ptr w) {
+        if (w) for (auto& s : strks) if (s.wep == w) return &s;
+        return nullptr;
     }
 
     // lasers nobody gave settings to (meows own wail). real code reads them without checking and dies
@@ -246,10 +284,10 @@ namespace {
         { 0, -0.745f, -0.377f }, { 0, 0, 0 },
     };
 
-    // sit it on the floor and keep it out of walls
+    // on the ground it sits at your feet, mid air it stays where you popped it. keeps out of walls either way
     void thunput(const float* ft, const float* r, const float* u, const float* f, const float* fl, float* o) {
         float g = ft[1], c[3], go = ahead, sd = 0;
-        flory(ft[0], ft[2], ft[1] + 1.0f, ft[1] - 30.0f, &g);
+        bool gnd = flory(ft[0], ft[2], ft[1] + 1.0f, ft[1] - step, &g);
         c[0] = ft[0]; c[1] = g + legs + muzy; c[2] = ft[2];
         float rv[3] = { -r[0], -r[1], -r[2] };
         float a = wallfree(c, r, wide), b = wallfree(c, rv, wide);
@@ -263,7 +301,7 @@ namespace {
         }
         for (int i = 0; i < 3; i++) o[i] = ft[i] + r[i] * sd + fl[i] * go + u[i] * muzy + f[i] * muzz;
         o[1] += g - ft[1] + legs;
-        float up = -100;
+        float up = gnd ? -100 : 0;   // in the air only ever push it up
         for (auto& p : feet) {
             float w[3], y;
             for (int i = 0; i < 3; i++) w[i] = o[i] + r[i] * p[0] + u[i] * p[1] + f[i] * p[2];
@@ -306,10 +344,9 @@ namespace {
     }
 
     // whoever is playing on this console
-    ptr mypl() {
+    ptr plnum(int i) {
         ptr g = *fn<ptr*>(a_plys);
         if (!g) return 0;
-        int i = at<int>(g, 0xdcd4);
         if (i < 0 || i >= at<int>(g, 0xc8)) return 0;
         ptr e = at<ptr>(at<ptr>(g, 0xd0), i * 8);
         if (!e) return 0;
@@ -318,6 +355,11 @@ namespace {
         if (id == -1 || !l || at<int>(l, 0x88) != id) return 0;
         ptr a = at<ptr>(l, 0x80);
         return a && (u32)(at<int>(a, 0x24) - 7) >= 5 ? a : 0;
+    }
+
+    ptr mypl() {
+        ptr g = *fn<ptr*>(a_plys);
+        return g ? plnum(at<int>(g, 0xdcd4)) : 0;
     }
 
     // 1 right next to the beam, 0 when its too far to care
@@ -375,6 +417,331 @@ namespace {
         fn<void (*)(ptr, float)>(a_setscl)(a, 1.0f);
     }
 
+    int now() { ptr c = **fn<ptr**>(a_clock); return c ? at<int>(c, 0x150) : 0; }
+
+    ptr padp() {
+        ptr g = **fn<ptr**>(a_padmgr);
+        return g ? fn<ptr (*)(ptr, u32, ptr)>(a_padget)(g, at<u32>(g, 0x110), *fn<ptr*>(a_padkey)) : 0;
+    }
+
+    hnd phnd(ptr prm) { return { fn<u64 (*)(ptr)>(a_phnd)(prm), at<int>(at<ptr>(prm, 0x28), 0xc) }; }
+
+    int teamof(ptr a) {
+        if (!a || at<u32>(a, 0x200) <= 0x18) return -1;
+        ptr c = at<ptr>(at<ptr>(a, 0x208), 0xc0);
+        if (c) c = at<ptr>(c, 0x20);
+        if (c) c = at<ptr>(c, 0x108);
+        if (c) c = at<ptr>(c, 8);
+        return c ? at<int>(c, 0x6b8) : -1;
+    }
+
+    // only the map itself + your teams squids while you aim. ring stays and is as big as the tornado
+    void mapbare(ptr m) {
+        ptr c = at<ptr>(m, 0x2e8), ly = at<ptr>(m, 0x2e0);
+        if (!fxok(c, at<u64>(m, 0x2f0))) return;
+        ptr a = mypl();
+        int tm = teamof(a);
+        bool pal[10];
+        for (int i = 0; i < 10; i++) pal[i] = tm >= 0 && teamof(plnum(i)) == tm;
+        for (ptr o = 0x308; o < 0xb60; o += 8) {
+            if (o >= 0x378 && o < 0xb48) {   // 10 players, 0xc8 each. 8 and 0x18 are the squid
+                ptr k = (o - 0x378) % 0xc8;
+                if ((k == 8 || k == 0x18) && pal[(o - 0x378) / 0xc8]) continue;
+            }
+            ptr e = at<ptr>(m, o);
+            u32 id = at<u32>(m, o + 8);
+            if (e == c || (e & 7) || !id || e + 0x4000000 < c || e > c + 0x4000000) continue;
+            if (!fxok(e, id)) continue;
+            at<v3>(e, 0xd4) = v3{};
+            at<u32>(e, 0x1a4) |= 0x20;
+        }
+        if (!a || !ly) return;
+        auto prj = fn<void (*)(float*, const float*, ptr)>(a_msproj);
+        float w[3] = { 0, at<float>(a, 0x290), 0 }, x[3] = { blow, w[1], 0 }, p[2] = {}, q[2] = {};
+        prj(p, w, ly); prj(q, x, ly);
+        float k = sqrtf((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1])) / 14;
+        k = k < 1.5f ? 1.5f : k > 5 ? 5 : k;
+        k *= 1 + 0.006f * abs(now() % 40 - 20);   // breathe a little
+        at<v3>(c, 0xd4) = v3{ k, k, k };
+        at<u32>(c, 0x1a4) |= 0x24;
+    }
+
+    // whatever is under the map cursor. game only goes world -> map so walk it backwards
+    bool mapspot(ptr m, float roof, v3* out) {
+        ptr ly = at<ptr>(m, 0x2e0), a = mypl();
+        if (!ly || !a || !at<ptr>(ly, 0x78)) return false;
+        const float *cu = &at<float>(m, 0xb74), *eye = &at<float>(at<ptr>(ly, 0x78), 0x38);
+        auto prj = fn<void (*)(float*, const float*, ptr)>(a_msproj);
+        float w[3] = { 0, at<float>(a, 0x290), 0 }, o[2] = {}, x[2] = {}, z[2] = {};
+        bool ok = false;
+        for (int i = 0; i < 12 && !ok; i++) {
+            float wx[3] = { w[0] + 0.5f, w[1], w[2] }, wz[3] = { w[0], w[1], w[2] + 0.5f };
+            prj(o, w, ly); prj(x, wx, ly); prj(z, wz, ly);
+            float ex = cu[0] - o[0], ey = cu[1] - o[1];
+            if (fabsf(ex) + fabsf(ey) < 0.2f) { ok = true; break; }
+            float p = (x[0] - o[0]) * 2, q = (z[0] - o[0]) * 2, r = (x[1] - o[1]) * 2, s = (z[1] - o[1]) * 2;
+            float dt = p * s - q * r;
+            if (!(fabsf(dt) > 1e-6f)) break;
+            w[0] += (ex * s - ey * q) / dt;
+            w[2] += (ey * p - ex * r) / dt;
+        }
+        if (!ok || !(fabsf(w[0]) + fabsf(w[2]) < 2000)) { wlog("strike: cursor lost %.0f %.0f", cu[0], cu[1]); return false; }
+        // high platforms are fine. way above spawn is a ceiling the map doesnt show, go through those
+        float a0[3], far[3], v[3], h[3], n[3];
+        for (int i = 0; i < 3; i++) { a0[i] = eye[i]; v[i] = w[i] - eye[i]; far[i] = eye[i] + v[i] * 1.5f; }
+        norm(v);
+        for (int k = 0; k < 12 && thunray(a0, far, h, n); k++) {
+            if (h[1] > roof) { for (int i = 0; i < 3; i++) a0[i] = h[i] + v[i] * 0.4f; continue; }
+            float y;
+            if (n[1] < 0.5f && flory(h[0] + n[0] * 0.6f, h[2] + n[2] * 0.6f, h[1] + 0.1f, h[1] - 40, &y)) {
+                h[0] += n[0] * 0.6f; h[1] = y; h[2] += n[2] * 0.6f;
+            }
+            memcpy(w, h, 12);
+            break;
+        }
+        *out = { w[0], w[1], w[2] };
+        wlog("strike: map %.0f %.0f is %.1f %.1f %.1f", cu[0], cu[1], w[0], w[1], w[2]);
+        return true;
+    }
+
+    alignas(16) u8 rkbuf[0x100], blbuf[0x100];
+    ptr rkarg = 0, blarg = 0;
+
+    ptr argmk(ptr f, u8* b) {
+        argto = b;
+        fn<void* (*)(void*, void*)>(f)(nullptr, &fakeheap);
+        argto = argbuf;
+        return (ptr)b;
+    }
+
+    void argset(ptr g, const drop& d, v3 p, v3 v) {
+        memcpy((void*)(g + 8), d.who, 0x18);
+        at<int>(g, 8) = d.kd;
+        at<u32>(g, 0xc) = d.wid;
+        at<int>(g, 0x2c) = d.team;
+        at<v3>(g, 0x30) = p;
+        at<v3>(g, 0x3c) = v;
+        at<float>(g, 0x48) = 0;
+        at<u8>(g, 0x6d) = !d.net;
+    }
+
+    bool spwn(const char* n, ptr g) {
+        if (!(fn<u32 (*)(void*, const char**, ptr)>(a_prep)(nullptr, &n, g) & 1)) { wlog("%s: prep no", n); return false; }
+        return fn<u32 (*)(void*, void*, const char**, ptr, void*, int)>(a_spawn)(**fn<void***>(a_actmgr), nullptr, &n, g, nullptr, 1) & 1;
+    }
+
+    // nm = Missile going up, Fall coming down. Mark is the thing on the ground, Launch Spot
+    // and Land are only there to make noise, the real ones move too fast to hear
+    bool rokt(const char* nm, const drop& d, v3 a, v3 b, int end) {
+        if (!rkarg) rkarg = argmk(a_rkarg, rkbuf);
+        argset(rkarg, d, a, { 0, b.y > a.y ? 1.0f : -1.0f, 0 });
+        at<int>(rkarg, 0x88) = end;
+        at<v3>(rkarg, 0x8c) = b;
+        at<u8>(rkarg, 0x98) = 1;
+        at<u64>(rkarg, 0xa0) = d.rk.h;
+        at<int>(rkarg, 0xa8) = d.rk.id;
+        return spwn(nm, rkarg);
+    }
+
+    bool boom(const drop& d) {
+        if (!blarg) blarg = argmk(a_blarg, blbuf);
+        argset(blarg, d, d.to, { 0, 1, 0 });
+        at<u64>(blarg, 0x70) = d.bl.h;
+        at<int>(blarg, 0x78) = d.bl.id;
+        at<int>(blarg, 0x80) = d.t0 + landat;
+        return spwn("BulletBlastSpInkstrike", blarg);
+    }
+
+    void fxteam(fxh& h, int tm) {
+        ptr st = h.a + 0x80, n = at<int>(h.a, 0x94);
+        int k = 0;
+        for (ptr e = at<ptr>(h.a, 0x88); e && e != st && k < 16; e = at<ptr>(e, 8), k++) {
+            ptr q = at<ptr>(e - n, 0xb0);
+            if (!q || at<int>(e - n, 0xb8) != at<int>(q, 0x54) || !at<ptr>(q, 0x1f0)) continue;
+            at<int>(at<ptr>(q, 0x1f0), 0xc) = tm == 3 || tm == -1 ? 0 : tm;
+        }
+    }
+
+    // same width as the ink on the ground, then it closes up at the end so it doesnt just vanish.
+    // has to be in fxfin, the game writes its own size every frame and wins anywhere else
+    int drpn = 0;
+    constexpr float marksz = 0.75f;
+
+    // is this one of our tornados
+    bool twis(ptr q, drop** o) {
+        for (auto& d : drops) if (d.on) if (fxok(d.tw.a, d.tw.b)) {
+            ptr h = d.tw.a, e = at<ptr>(h, 0x88);
+            if (e && e != h + 0x80 && at<ptr>(e - at<int>(h, 0x94), 0xb0) == q) { *o = &d; return true; }
+        }
+        return false;
+    }
+
+    // which part of the marker is this
+    int mkis(ptr e) {
+        ptr q = at<ptr>(e, 0x80);
+        for (auto& d : drops) if (d.on) for (auto& h : d.mk) if (fxok(h.a, h.b)) {
+            ptr z = at<ptr>(h.a, 0x88);
+            if (!z || z == h.a + 0x80 || at<ptr>(z - at<int>(h.a, 0x94), 0xb0) != q) continue;
+            int k = 0;
+            for (ptr p = at<ptr>(q, 0x180); p && k < 8; p = at<ptr>(p, 0x88), k++) if (p == e) return k;
+        }
+        return -1;
+    }
+
+    void fxsize(ptr h) {
+        for (auto& d : drops) {
+            if (!d.on) continue;
+            for (auto& q : d.mk) if (h == q.a && fxok(q.a, q.b)) {   // sits at 0 0 0 if you dont put it there yourself
+                static const float x[3] = { 1, 0, 0 }, y[3] = { 0, 1, 0 }, z[3] = { 0, 0, 1 };
+                fxput(q, x, y, z, &d.to.x);
+                at<v3>(h, 0xd4) = v3{ marksz, marksz, marksz };
+                at<u32>(h, 0x1a4) |= 0x29;
+                return;
+            }
+        }
+    }
+
+    void fxgo(drop& d, int n) {
+        if (fxok(d.tw.a, d.tw.b)) {
+            if (n >= landat + stay) fn<void (*)(fxh*)>(a_fxkill)(&d.tw);
+            else fxteam(d.tw, d.team);
+        }
+        for (auto& q : d.mk) if (fxok(q.a, q.b)) {
+            if (n >= landat) fn<void (*)(fxh*)>(a_fxkill)(&q);
+            else fxteam(q, d.team);
+        }
+    }
+
+    fxh fxnew(ptr b) {
+        ptr a = at<ptr>(b, 0x10);
+        if (!a || at<u32>(a, 0x200) <= 0xd || !at<ptr>(a, 0x208)) return fxh{};
+        ptr xl = at<ptr>(at<ptr>(a, 0x208), 0x68);
+        if (!xl) return fxh{};
+        const char* k = "Burst";
+        fxh h = fn<fxh (*)(ptr, const char**, int)>(a_play)(xl, &k, 2);
+        return fxok(h.a, h.b) ? h : fxh{};
+    }
+
+    // called from inside the tornado. all the growing and closing is in the effect itself now (SpThunderTornado)
+    void twist(ptr b) {
+        ptr g = at<ptr>(b, 0x108);
+        if (!g) return;
+        for (auto& d : drops) {
+            if (!d.on || !d.hit) continue;
+            if (at<int>(g, 0x80) != d.t0 + landat || at<int>(g, 0x2c) != d.team || fabsf(at<float>(g, 0x30) - d.to.x) + fabsf(at<float>(g, 0x38) - d.to.z) > 1) continue;
+            int a = now() - d.t0 - landat;
+            if (a > 20 || d.tw.a || d.tries > 20) return;
+            d.tw = fxnew(b);
+            bool ok = d.tw.a;
+            if (ok) fxteam(d.tw, d.team);
+            else d.tries++;
+            if (ok || d.tries == 1) wlog("strike: tornado fx %d f%d", ok, a);
+            return;
+        }
+    }
+
+    // the glitchy hologram thing on the spot. only lasts a second so keep starting it till the rocket is there
+    void marky(ptr b) {
+        ptr g = at<ptr>(b, 0x108);
+        if (!g) return;
+        for (auto& d : drops) {
+            if (!d.on || at<int>(g, 0x88) != d.t0 + landat + 1) continue;
+            if (fabsf(at<float>(g, 0x8c) - d.to.x) + fabsf(at<float>(g, 0x94) - d.to.z) > 1) continue;
+            int a = now() - d.t0;
+            if (a >= landat) return;
+            for (int i = 0; i < 4; i++) {
+                if (a < i * 40 || d.mk[i].a) continue;
+                d.mk[i] = fxnew(b);
+                if (!d.mk[i].a) return;
+                fxteam(d.mk[i], d.team);
+                float* m = &at<float>(d.mk[i].a, 0xe0);
+                wlog("strike: mark %d f%d at %.1f %.1f %.1f %.2f", i, a, m[3], m[7], m[11], m[0]);
+            }
+            return;
+        }
+    }
+
+    // "Deploy!" over the map. the normal way in gives up when some menu flags are set so go around it
+    void cardgo() {
+        static int said = 0;
+        plhit = false;
+        fn<void (*)(int)>(a_plshow)(strkid);
+        int id = *at<int*>(fn<ptr>(a_plid), 0);
+        ptr l = *at<ptr*>(fn<ptr>(a_scrs), 0), m = *at<ptr*>(fn<ptr>(a_uimg), 0);
+        if (!id || !l || !m) return;
+        ptr q = at<ptr>(l, 0x28);
+        u32 i = vf<u32 (*)(ptr, int)>(q, 0x48)(q, id);
+        if (i >= at<u32>(l, 8)) return;
+        ptr u = at<ptr>(at<ptr>(l, 0x10), i * 8);
+        if (!u) return;
+        bool nat = plhit;
+        if (!nat) fn<void (*)(ptr, int)>(a_plgd)(u, strkid);
+        if (said++ % 60 == 0 && said < 600)
+            wlog("strike: card nat=%d mg %d %d %d cur=%d bad=%d on=%d off=%d left=%d st %d %d", nat, at<int>(m, 0xd0), at<u8>(m, 0x11c), at<u8>(m, 0x11e),
+                at<int>(u, 0x21c), at<int>(u, 0x220), at<u8>(u, 0x225), at<u8>(u, 0x226), at<int>(u, 0x218), at<u8>(u, 0x16d), at<u8>(u, 0x16e));
+    }
+
+    // runs every frame for everybodys strikes
+    void dropgo() {
+        int t = now(), k = 0;
+        for (auto& d : drops) k += d.on;
+        drpn = k;
+        for (auto& d : drops) {
+            if (!d.on) continue;
+            int n = t - d.t0;
+            if (n < -60 || n > landat + stay + 5) { d.on = false; continue; }
+            fxgo(d, n);
+            if (!d.fell && n >= fallat) {
+                d.fell = true;
+                rokt("BulletSpInkstrikeFall", d, { d.to.x, d.to.y + sky, d.to.z }, d.to, d.t0 + landat);
+                rokt("BulletSpInkstrikeSpot", d, d.to, { d.to.x, d.to.y + 0.2f, d.to.z }, d.t0 + landat + 10);
+            }
+            if (n < landat || d.hit) continue;
+            d.hit = true;
+            bool ok = boom(d);
+            rokt("BulletSpInkstrikeLand", d, d.to, { d.to.x, d.to.y + 0.2f, d.to.z }, t + 90);
+            wlog("strike: boom ok=%d %s f%d", ok, d.net ? "net" : "mine", n);
+        }
+    }
+
+    u32 thunstrk(strk* s, ptr sh, ptr pkt, u32 tick, bool net) {
+        ptr w = s->wep;
+        v3 to;
+        if (net) {
+            if (!pkt || at<u32>(pkt, 0) != tagk) { wlog("strike: net launch no tag"); return 0; }
+            to = at<v3>(pkt, 8);
+            if (!(fabsf(to.x) + fabsf(to.y) + fabsf(to.z) < 1e5f)) { wlog("strike: net launch junk"); return 0; }
+        } else {
+            if (!s->pick) return 0;
+            to = s->to;
+            at<u32>(w, 0x444) = tagk;
+            at<v3>(w, 0x44c) = to;
+            at<v3>(w, 0x458) = v3{ 0, 0, 1 };
+        }
+        drop* d = &drops[0];
+        for (auto& q : drops) if (!q.on) { d = &q; break; }
+        *d = drop{};
+        d->net = net; d->rk = s->rk; d->bl = s->bl; d->to = to;
+        memcpy(d->who, (void*)(sh + 8), 0x18);
+        int kd = at<int>(w, 0x118) - 1, t = now();
+        d->kd = kd >= 0 && kd <= 2 ? kd : 2;
+        d->wid = at<u32>(w, 0x11c);
+        d->team = at<int>(sh, 0x2c);
+        d->t0 = (u32)(t - (int)tick + 5) < 90 ? (int)tick : t;
+        float m[12];
+        v3 a = to;
+        if (handmtx(w, m)) a = { m[3], m[7] + 0.5f, m[11] };
+        d->on = true;
+        bool ok = rokt("BulletSpInkstrikeMissile", *d, a, { a.x, a.y + sky, a.z }, d->t0 + upfor);
+        rokt("BulletSpInkstrikeLaunch", *d, a, { a.x, a.y + 0.2f, a.z }, d->t0 + landat);
+        rokt("BulletSpInkstrikeMark", *d, to, { to.x, to.y + 0.2f, to.z }, d->t0 + landat + 1);
+        s->pick = false;
+        s->seen = -999;
+        if (!net) camshk("FuwaStrong", 1.0f);
+        wlog("strike: %s rocket=%d who=%x team=%d late=%d to %.1f %.1f %.1f", net ? "net" : "mine", ok, at<u32>(sh, 0x1c), d->team, t - d->t0, to.x, to.y, to.z);
+        return 1;
+    }
+
     // how wide the wave is drawn, n frames after it fires. first ~half second is the
     // big flash (tube goes .12 -> 1 -> 1.04, times 1.2), after that its just the normal tube
     float wavwide(float n) {
@@ -389,13 +756,23 @@ HOOK_DEFINE_TRAMPOLINE(fwinit) {
     static u64 Callback(ptr w, ptr* inf) {
         u64 ret = Orig(w, inf);
         if (wail* old = wget(w)) old->wep = 0;
+        if (strk* old = sget(w)) old->wep = 0;
         if (!(ret & 1) || !inf || !inf[0]) return ret;
         ptr cmp = at<ptr>(inf[0], 0x208);
         if (!cmp) return ret;
         ptr tbl = at<ptr>(cmp, at<u32>(inf[0], 0x200) < 0x18 ? 0 : 0xb8);
         if (!tbl) return ret;
-        const char* n = "SuperLaserParam";
-        ptr prm = fn<ptr (*)(ptr, const char**)>(a_find)(tbl, &n);
+        auto find = [&](const char* k) { return fn<ptr (*)(ptr, const char**)>(a_find)(tbl, &k); };
+        ptr rk = find("MissileParam"), bl = rk ? find("BlastParam") : 0;
+        if (bl) {
+            strk* s = &strks[0];
+            for (auto& q : strks) if (!q.wep) { s = &q; break; }
+            *s = strk{};
+            s->wep = w; s->rk = phnd(rk); s->bl = phnd(bl); s->seen = -999;
+            wlog("strike: ready");
+            return ret;
+        }
+        ptr prm = find("SuperLaserParam");
         if (!prm) return ret;   // normal super chump
         wail* s = wnew(w);
         s->hnd = fn<u64 (*)(ptr)>(a_phnd)(prm);
@@ -407,6 +784,22 @@ HOOK_DEFINE_TRAMPOLINE(fwinit) {
 
 HOOK_DEFINE_TRAMPOLINE(fwtrig) {
     static void Callback(ptr act, ptr inp) {
+        if (strk* s = sget(at<ptr>(act, 0x38))) {
+            ptr p = padp();
+            if (!p) return;
+            int t = now();
+            bool can = at<int>(act, 0x44) < 0 && !at<u8>(act, 0x48);
+            if (can) {
+                if (t - s->seen > 10 || t < s->seen) s->pick = false;
+                s->seen = t;
+            }
+            u32 old = at<u32>(p, 8);
+            at<u32>(p, 8) = s->pick ? old | b_fire : old & ~b_fire;   // no spot no launch
+            Orig(act, inp);
+            at<u32>(p, 8) = old;
+            at<u32>(act, 0x40) = 0;
+            return;
+        }
         if (!wget(at<ptr>(act, 0x38))) { Orig(act, inp); return; }
         ptr own = at<ptr>(act, 0x58);
         me = own ? at<ptr>(own, 0x108) : 0;
@@ -417,12 +810,12 @@ HOOK_DEFINE_TRAMPOLINE(fwtrig) {
 };
 
 HOOK_DEFINE_TRAMPOLINE(fwgnd) {
-    static u64 Callback(ptr w, ptr own) { return wget(w) ? 1 : Orig(w, own); }
+    static u64 Callback(ptr w, ptr own) { return wget(w) || sget(w) ? 1 : Orig(w, own); }
 };
 
 HOOK_DEFINE_TRAMPOLINE(fwtgt) {
     static u64 Callback(ptr w, v3* t, v3* p, ptr own, u64 x, u32 md) {
-        if (!wget(w)) return Orig(w, t, p, own, x, md);
+        if (!wget(w) && !sget(w)) return Orig(w, t, p, own, x, md);
         if (t) *t = v3{};
         if (p) *p = v3{};
         return 1;
@@ -431,6 +824,7 @@ HOOK_DEFINE_TRAMPOLINE(fwtgt) {
 
 HOOK_DEFINE_TRAMPOLINE(fwaim) {
     static void Callback(ptr w, ptr own, u64 x) {
+        if (sget(w)) return;
         wail* s = wget(w);
         if (!s) { Orig(w, own, x); return; }
         if (me) guid(s, me);
@@ -440,10 +834,10 @@ HOOK_DEFINE_TRAMPOLINE(fwaim) {
 HOOK_DEFINE_TRAMPOLINE(fwput) {
     static void Callback(ptr w) {
         wail* s = wget(w);
-        ptr a = s ? at<ptr>(w, 0x10) : 0;
+        ptr a = s || sget(w) ? at<ptr>(w, 0x10) : 0;
         float m[12];
         if (s && s->fx.a && ++s->idle > 3) guidoff(s);
-        if (!s || !a || !handmtx(w, m)) { Orig(w); return; }
+        if (!a || !handmtx(w, m)) { Orig(w); return; }
         fn<void (*)(ptr, const float*)>(a_setmtx)(a, m);
         fn<void (*)(ptr, float)>(a_setscl)(a, 1.0f);
     }
@@ -451,9 +845,10 @@ HOOK_DEFINE_TRAMPOLINE(fwput) {
 
 HOOK_DEFINE_TRAMPOLINE(fwshot) {
     static u32 Callback(ptr w, ptr sh, ptr pkt, float* t, float* face, u32 ix, u32 tick) {
+        bool net = cameby(r_net);
+        if (strk* k = sget(w); k && sh) return thunstrk(k, sh, pkt, tick, net);
         wail* s = wget(w);
         if (!s || !sh) return Orig(w, sh, pkt, t, face, ix, tick);
-        bool net = cameby(r_net);
         float o[3], d[3];
         if (net) {
             if (!pkt || at<u32>(pkt, 0) != tag) { wlog("wail: net launch no tag"); return 0; }
@@ -565,6 +960,208 @@ HOOK_DEFINE_TRAMPOLINE(lzcb) {
     }
 };
 
+// the big map. inkstrike keeps it open till you pick, A or ZR
+HOOK_DEFINE_TRAMPOLINE(mscalc) {
+    static void Callback(ptr m) {
+        dropgo();
+        int t = now();
+        strk* s = nullptr;
+        // you drop in from the sky so take the lowest of the first 10 secs
+        if (ptr a = mypl()) for (auto& q : strks) if (q.wep && q.homed < 600) {
+            float y = at<float>(a, 0x290);
+            if (!q.homed++ || y < q.home) q.home = y;
+        }
+        for (auto& q : strks) if (q.wep && t >= q.seen && t - q.seen <= 3) s = &q;
+        ptr p = s || mapmine ? padp() : 0;
+        mapup = at<u8>(m, 0x108);
+        if (!p) { Orig(m); return; }
+        u32 old = at<u32>(p, 8), b = old;
+        if (!s) {
+            if (mapup) b |= b_map;   // ran out of time
+            mapmine = false;
+        } else if (s->pick) {
+            b &= ~(b_ok | b_fire | b_map);
+            if (mapup) b |= b_map;
+            mapmine = false;
+        } else {
+            mapmine = true;
+            b &= ~(b_ok | b_fire | b_map);   // A would super jump, X would close it
+            if (!mapup) b |= b_map;
+            else if ((old & (b_ok | b_fire)) && mapspot(m, s->home + ceil_, &s->to)) { s->pick = true; b |= b_map; mapmine = false; }
+        }
+        if (mapmine && mapup) {   // map was already up
+            if (card) fn<void (*)(ptr)>(a_uihide)(card);
+            if (xup) fn<void (*)()>(a_xhide)();
+        }
+        at<u32>(p, 8) = b;
+        Orig(m);
+        at<u32>(p, 8) = old;
+        if (mapmine) mapbare(m);
+        mapup = at<u8>(m, 0x108);
+        if (mapmine && mapup) cardgo();
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(uishow) {
+    static void Callback(ptr u) {
+        if (at<ptr>(u, 0) == fn<ptr>(a_cardvt)) {
+            if (mapmine) return;
+            card = u;
+        }
+        Orig(u);
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(uihide) {
+    static void Callback(ptr u) {
+        if (at<ptr>(u, 0) == fn<ptr>(a_cardvt)) {
+            if (card != u) return;
+            card = 0;
+        }
+        Orig(u);
+    }
+};
+
+// close button in the corner
+HOOK_DEFINE_TRAMPOLINE(xshow) {
+    static void Callback(u32 a) {
+        if (mapmine) return;
+        xup = true;
+        Orig(a);
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(xhide) {
+    static void Callback() {
+        if (!xup && mapmine) return;
+        xup = false;
+        Orig();
+    }
+};
+
+// dotted lines to your team
+HOOK_DEFINE_TRAMPOLINE(mline) {
+    static u64 Callback(float x, float y, float z, float w, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) {
+        return mapmine ? 0 : Orig(x, y, z, w, a, b, c, d, e, f, g, h);
+    }
+};
+
+// nothing else gets the card while youre aiming
+HOOK_DEFINE_TRAMPOLINE(plgd) {
+    static void Callback(ptr u, int id) {
+        if (!mapmine || !mapup) { Orig(u, id); return; }
+        if (id != strkid) return;
+        plhit = true;
+        u8 off = at<u8>(u, 0x226);
+        at<u8>(u, 0x226) = 0;
+        if (at<int>(u, 0x21c) != id) at<u8>(u, 0x225) = 0;
+        Orig(u, id);
+        at<u8>(u, 0x226) = off;
+    }
+};
+
+// hud turns itself off while the map is up. ours has to stay
+HOOK_DEFINE_INLINE(hudhid) {
+    static void Callback(exl::hook::nx64::InlineCtx* c) {
+        static u8 nah[0x120] = {};
+        ptr u = c->X[19];
+        if (mapmine && at<ptr>(u, 0) == fn<ptr>(a_plvt) && at<int>(u, 0x21c) == strkid) c->X[8] = (ptr)nah;
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(pltxt) {
+    static void Callback(ptr u, ptr s, int id) {
+        static const char k[] = "SpInkstrike";
+        if (id != strkid || !s || at<int>(s, 0x10) < (int)sizeof k) { Orig(u, s, id); return; }
+        memcpy(at<char*>(s, 8), k, sizeof k);
+    }
+};
+
+// the rocket sits on your back while youre picking a spot. game does this for the 3 strikes one
+// by name so ours just gets added next to it
+HOOK_DEFINE_TRAMPOLINE(bktank) {
+    static void Callback(ptr c, int id) {
+        static const char* nm = "PlayerTank_TripleTornadoInk";   // has to have TripleTornado in it, game checks the name
+        ptr cur = at<ptr>(c, 0x2c0);
+        const char* cn = cur ? at<const char*>(cur, 0x50) : 0;
+        bool on = cn && !strcmp(cn, nm);
+        if (id != strkid) {
+            if (on) fn<void (*)(ptr, ptr)>(a_tkrm)(c, c + 0x2c0);
+            else {
+                int k = 7;
+                ptr f[4] = { fn<ptr>(a_tkfn), (ptr)&k, (ptr)&nm, 0 };
+                fn<void (*)(ptr, void*)>(a_tkdrop)(c, f);
+                at<void (*)(void*)>(f[0], 0x18)(f);
+            }
+            return Orig(c, id);
+        }
+        Orig(c, id);
+        if (on) return;
+        int n = fn<int (*)(int, const char**)>(a_tkid)(7, &nm);
+        if (n < 0) { wlog("strike: no tank row"); return; }
+        for (int i = 0; i < at<int>(c, 0xe0); i++) {   // already on its way
+            ptr q = at<ptr*>(c, 0xe8)[i];
+            if (!at<u8>(q, 0x41) && at<int>(q, 0x10) == 7 && at<int>(q, 0x14) == n) return;
+        }
+        int v = fn<int (*)(int, const char**)>(a_tkvar)(7, &nm);
+        fn<void (*)(ptr, int, int, int, const char**, int)>(a_tkadd)(c, 7, n, v, &nm, 1);
+        wlog("strike: tank on %d", n);
+    }
+};
+
+// normal ones die the second theyre full size. ours stays a bit
+HOOK_DEFINE_INLINE(blend) {
+    static void Callback(exl::hook::nx64::InlineCtx* c) {
+        if (c->W[8] != (u32)grow) return;
+        c->W[8] = stay;
+        twist(c->X[19]);
+    }
+};
+
+// once its full size it kept painting while spinning, which rounds the swirl off into a circle
+HOOK_DEFINE_INLINE(inkst) {
+    static void Callback(exl::hook::nx64::InlineCtx* c) {
+        if ((int)c->W[27] > grow) c->W[8] = 99999;
+    }
+};
+
+HOOK_DEFINE_INLINE(fxfin) {
+    static void Callback(exl::hook::nx64::InlineCtx* c) {
+        if (drpn) fxsize(c->X[0]);
+    }
+};
+
+// every effect in the game goes through these 2 so get out quick
+HOOK_DEFINE_TRAMPOLINE(emmtx) {
+    static void Callback(ptr q, float* m) {
+        drop* d;
+        if (!drpn || !twis(q, &d)) { Orig(q, m); return; }
+        // real size and right on the spot, the game wants to blow it up and lift it
+        float b[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, d->to.x, d->to.y, d->to.z, 1 };
+        Orig(q, b);
+    }
+};
+
+// rings in the middle burn white, the bands around it keep the team color
+HOOK_DEFINE_TRAMPOLINE(emcol) {
+    static void Callback(float x, float y, ptr e) {
+        int i = drpn ? mkis(e) : -1;
+        if (i >= 0) {
+            static const float hot[3] = { 12, 3, 1 };
+            float g = hot[i % 3];
+            at<v3>(at<ptr>(e, 0x80), 0x130) = v3{ g, g, g };
+        }
+        Orig(x, y, e);
+    }
+};
+
+HOOK_DEFINE_TRAMPOLINE(misl) {
+    static void Callback(ptr b) {
+        if (drpn) marky(b);
+        Orig(b);
+    }
+};
+
 void unmeow() {
     int n = 0;
     for (auto& e : ogl) {
@@ -592,9 +1189,30 @@ extern "C" void exl_main(void*, void*) {
     lzrad::InstallAtOffset(a_lzrad);
     lzcb::InstallAtOffset(a_lzcb);
     hitq::InstallAtOffset(a_hitq);
+    mscalc::InstallAtOffset(a_mscalc);
+    uishow::InstallAtOffset(a_uishow);
+    uihide::InstallAtOffset(a_uihide);
+    mline::InstallAtOffset(a_mline);
+    blend::InstallAtOffset(a_blend);
+    inkst::InstallAtOffset(a_inkst);
+    fxfin::InstallAtOffset(a_fxfin);
+    misl::InstallAtOffset(a_misl);
+    emmtx::InstallAtOffset(a_emmtx);
+    emcol::InstallAtOffset(a_emcol);
+    plgd::InstallAtOffset(a_plgd);
+    pltxt::InstallAtOffset(a_pltxt);
+    hudhid::InstallAtOffset(a_hudhid);
+    bktank::InstallAtOffset(a_tank);
+    xshow::InstallAtOffset(a_xshow);
+    xhide::InstallAtOffset(a_xhide);
 
     exl::patch::CodePatcher g(a_gauge);
-    for (u32 op : { 0x1ac80a89u, 0x7100113fu, 0x540000a0u, 0x1b08d134u, 0x14000003u }) g.Write<u32>(op);
+    for (u32 op : { 0x1ac80a89u, 0x5100112au, 0x7100055fu, 0x54000089u, 0x1b08d134u }) g.Write<u32>(op);
+
+    // game wont let effects last longer than they were made for, tornado vanished after 0.8s cause of it.
+    // cap is 4x now, nothing else in elink goes over 1
+    exl::patch::CodePatcher lc(a_lifcap);
+    lc.Write<u32>(0x1e221001);
     wlog("subsdk4 up");
 }
 
