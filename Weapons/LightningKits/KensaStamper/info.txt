@@ -7,7 +7,7 @@ Saber_Normal
 [SUB]
 Bomb_Suction
 [Special]
-SpBlower
+SpBigLaser
 [POINTS]
 190
 [ID]

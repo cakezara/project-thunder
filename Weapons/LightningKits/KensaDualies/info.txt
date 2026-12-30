@@ -7,7 +7,7 @@ Maneuver_Normal
 [SUB]
 Bomb_Torpedo
 [Special]
-SpJetpack
+SpBigLaser
 [POINTS]
 200
 [ID]
